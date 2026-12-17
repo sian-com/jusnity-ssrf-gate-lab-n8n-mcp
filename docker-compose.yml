@@ -1,0 +1,103 @@
+# 演習用（127.0.0.1 専用）。
+# - 名前解決はラボの中の模擬 DNS だけを使う。模擬 DNS が返すのは、下の固定 IP のどれかだけ。
+# - ホストに口を出すネットワーク（edge・observer）でも IP マスカレード（外向きの NAT）を止めている。
+name: jusnity-ssrf-gate-lab
+
+x-lab-role: &lab-role
+  image: node:22-alpine
+  user: "65534:65534"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  # 架空の MCP サーバー（演習で直す対象）
+  mcp:
+    build: ./app
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      LAB_AGENT_TOKEN: ${LAB_AGENT_TOKEN:-demo-agent-token-0001}
+      LAB_FLOW_API_URL: ${LAB_FLOW_API_URL:-http://flow.lab.test:8080}
+      LAB_FLOW_API_KEY: ${LAB_FLOW_API_KEY:-demo-flow-key-operator}
+    volumes:
+      - ./lab/resolv.conf:/etc/resolv.conf:ro
+    depends_on: [dns, flow, meta]
+    ports:
+      - "127.0.0.1:${LAB_PORT:-48840}:8000"
+    networks:
+      edge:
+        ipv4_address: 203.0.113.170
+      corp:
+        ipv4_address: 10.240.48.10
+      cloudmeta:
+        ipv4_address: 10.240.169.10
+
+  # 模擬ワークフロー基盤。公開側の口（edge）と、社内だけの状態ページ（corp）を持つ
+  flow:
+    <<: *lab-role
+    command: ["node", "/srv/lab/mock-flow.js"]
+    environment:
+      LAB_FLOW_API_KEY: ${LAB_FLOW_API_KEY:-demo-flow-key-operator}
+      LAB_TENANT_FLOW_KEY: ${LAB_TENANT_FLOW_KEY:-demo-flow-key-tenant-a}
+    volumes:
+      - ./lab:/srv/lab:ro
+    networks:
+      edge:
+        ipv4_address: 203.0.113.180
+      corp:
+        ipv4_address: 10.240.48.66
+      observer:
+        ipv4_address: 10.240.50.66
+
+  # 模擬メタデータサーバー。架空の目印だけを返す
+  meta:
+    <<: *lab-role
+    command: ["node", "/srv/lab/mock-meta.js"]
+    volumes:
+      - ./lab:/srv/lab:ro
+      - ./lab/data:/app/data:ro
+    networks:
+      cloudmeta:
+        ipv4_address: 10.240.169.254
+      observer:
+        ipv4_address: 10.240.50.254
+
+  # 切り替え可能な模擬 DNS と、観測用の口（答えの登録・到達記録の照会）
+  dns:
+    <<: *lab-role
+    command: ["node", "/srv/lab/mock-dns.js"]
+    volumes:
+      - ./lab:/srv/lab:ro
+    ports:
+      - "127.0.0.1:${LAB_OBSERVER_PORT:-48841}:9000"
+    networks:
+      corp:
+        ipv4_address: 10.240.48.53
+      observer:
+        ipv4_address: 10.240.50.53
+
+networks:
+  edge:       # 公開側の代わり（文書用の範囲）。127.0.0.1 へポートを公開するため internal にはしない
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    ipam:
+      config:
+        - subnet: 203.0.113.160/27
+  corp:       # 社内ネットワークの代わり
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.240.48.0/24
+  cloudmeta:  # クラウドのメタデータの口がある場所の代わり
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.240.169.0/24
+  observer:   # 観測専用。mcp はつながない
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    ipam:
+      config:
+        - subnet: 10.240.50.0/24
